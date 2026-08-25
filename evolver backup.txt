@@ -1,0 +1,449 @@
+import itertools
+
+import numpy as np
+import matplotlib.pyplot as plt
+import fitness_functions as f
+from pathos.pools import ProcessPool
+
+class Evolver:
+
+    def __init__(self, population=1000, genotype_size=1000, phenotype_size=50,
+                 mutation_rate=0.001, num_mate_choices=1,selection_strength=1,
+                 selected_proportion=0.5, generations=1000, fitness_function=None, fitness_function_name="",
+                 selection_function=None, selection_function_name="", seed=None):
+        self.seed = seed
+        self.rng = np.random.default_rng(seed)
+        self.population = population
+        self.genotype_size = genotype_size
+        self.phenotype_size = phenotype_size
+        self.mutation_rate = mutation_rate
+        self.num_mate_choices = num_mate_choices
+        self.selection_strength = selection_strength
+        self.selected_proportion = selected_proportion
+        self.generations = generations
+        fitness_direction = None
+        self.fitness_function = fitness_function
+        self.fitness_direction = None
+        self.fitness_function_name = fitness_function_name
+        if fitness_function is None:
+            self.fitness_function, self.fitness_direction = f.linear_function_creator(phenotype_size)
+            self.fitness_function_name = "Linear"
+
+        self.selection_function = selection_function
+        self.selection_function_name = selection_function_name
+        if selection_function is None:
+            self.selection_function = f.best
+            self.selection_function_name = "Best"
+
+        self.generation_history = []
+        self.avg_fitness_history = []
+        self.min_fitness_history = []
+        self.max_fitness_history = []
+        self.alignment_history = []
+        self.avg_genotype_spread_history = []
+        self.min_genotype_spread_history = []
+        self.max_genotype_spread_history = []
+        self.num_good_genes_history = []
+        self.avg_d_history = []
+        self.min_d_history = []
+        self.max_d_history = []
+        self.avg_preference_d_history = []
+        self.min_preference_d_history = []
+        self.max_preference_d_history = []
+        self.avg_phenotype_0_history = []
+        self.alignment_angle_history = []
+
+        self.multi_avg_fitness_history = []
+        self.multi_alignment_history = []
+        self.multi_avg_genotype_spread_history = []
+        self.multi_num_good_genes_history = []
+        self.multi_avg_d_history = []
+        self.multi_avg_preference_d_history = []
+        self.multi_avg_phenotype_0_history = []
+
+        self.var_name = None
+        self.var_history = []
+
+        self.phenotype_matrix = self.rng.normal(size=(self.genotype_size, self.phenotype_size))
+        self.preference_matrix = self.rng.normal(size=(self.genotype_size, self.phenotype_size))
+
+        self.gene_goodness = None
+        if self.fitness_direction is not None:
+            self.gene_goodness = self.phenotype_matrix @ fitness_direction
+
+        starting_genotype = self.rng.integers(0, 2, self.genotype_size, np.bool)
+        self.genotypes = np.tile(starting_genotype, (self.population, 1))
+
+    def reset(self, new_seed=True):
+        if new_seed:
+            self.phenotype_matrix = self.rng.normal(size=(self.genotype_size, self.phenotype_size))
+            self.preference_matrix = self.rng.normal(size=(self.genotype_size, self.phenotype_size))
+
+            self.gene_goodness = None
+            if self.fitness_direction is not None:
+                self.gene_goodness = self.phenotype_matrix @ self.fitness_direction
+        else:
+            self.rng = np.random.default_rng(self.seed)
+
+        self.generation_history = []
+        self.avg_fitness_history = []
+        self.min_fitness_history = []
+        self.max_fitness_history = []
+        self.alignment_history = []
+        self.avg_genotype_spread_history = []
+        self.min_genotype_spread_history = []
+        self.max_genotype_spread_history = []
+        self.num_good_genes_history = []
+        self.avg_d_history = []
+        self.min_d_history = []
+        self.max_d_history = []
+        self.avg_preference_d_history = []
+        self.min_preference_d_history = []
+        self.max_preference_d_history = []
+        self.avg_phenotype_0_history = []
+        self.alignment_angle_history = []
+
+        starting_genotype = self.rng.integers(0, 2, self.genotype_size, np.bool)
+        self.genotypes = np.tile(starting_genotype, (self.population, 1))
+
+    def produce_offspring(self, genome1, genome2):
+        average_genome = (genome1.astype(np.int8) + genome2.astype(np.int8)) / 2
+        p = average_genome * (1 - 2 * self.mutation_rate) + self.mutation_rate
+        return self.rng.binomial(1, p=p)
+
+    def run(self):
+        for gen in range(self.generations):
+
+            phenotypes = self.genotypes @ self.phenotype_matrix
+
+            #DEATH
+            fitnesses = self.fitness_function(phenotypes)
+
+            survivor_indices = self.selection_function(fitnesses, self.selected_proportion, self.selection_strength, self.rng)
+            survivors = len(survivor_indices)
+
+            num_surviving_females = survivors // 2
+            num_surviving_males = survivors - num_surviving_females
+
+            surviving_female_genotypes = self.genotypes[survivor_indices[:num_surviving_females]] #first half are female
+            surviving_female_preferences = surviving_female_genotypes @ self.preference_matrix
+
+            surviving_male_genotypes = self.genotypes[survivor_indices[num_surviving_females:]]
+            surviving_male_phenotypes = phenotypes[survivor_indices[num_surviving_females:]]
+
+            mate_pairs = []
+
+            for i in range(self.population):
+                female_index = i % num_surviving_females
+
+                female_preference = surviving_female_preferences[female_index]
+
+                suitor_indices = self.rng.choice(num_surviving_males, self.num_mate_choices, replace=False)
+
+                suitor_phenotypes = surviving_male_phenotypes[suitor_indices]
+                preferences = female_preference @ suitor_phenotypes.T
+                mate_index = suitor_indices[np.argmax(preferences)]
+
+                mate_pairs.append((female_index, int(mate_index)))
+
+            next_generation = []
+
+            for pair in mate_pairs:
+                next_generation.append(self.produce_offspring(surviving_female_genotypes[pair[0]], surviving_male_genotypes[pair[1]]))
+
+            self.genotypes = np.stack(next_generation)
+
+            self.avg_fitness_history.append(np.mean(fitnesses))
+            self.min_fitness_history.append(np.min(fitnesses))
+            self.max_fitness_history.append(np.max(fitnesses))
+            self.generation_history.append(gen)
+            mean_genotype = np.mean(self.genotypes, axis=0)
+            genotype_spread = mean_genotype * (1 - mean_genotype)
+            self.avg_genotype_spread_history.append(np.mean(genotype_spread))
+            self.min_genotype_spread_history.append(np.min(genotype_spread))
+            self.max_genotype_spread_history.append(np.max(genotype_spread))
+            avg_female_preference = np.mean(surviving_female_preferences, axis=0)
+            avg_male_phenotype = np.mean(surviving_male_phenotypes, axis=0)
+            male_female_alignment = np.dot(avg_male_phenotype, avg_female_preference)
+            self.alignment_history.append(male_female_alignment)
+            d = np.sqrt(np.sum(phenotypes ** 2, axis=1))
+            self.avg_d_history.append(np.mean(d))
+            self.min_d_history.append(np.min(d))
+            self.max_d_history.append(np.max(d))
+            preference_ds = np.sqrt(np.sum(surviving_female_preferences ** 2, axis=1))
+            self.avg_preference_d_history.append(np.mean(preference_ds))
+            self.min_preference_d_history.append(np.min(preference_ds))
+            self.max_preference_d_history.append(np.max(preference_ds))
+            self.avg_phenotype_0_history.append(np.mean(phenotypes[:, 0]))
+            alignment_angle = male_female_alignment / np.sqrt(np.sum(avg_female_preference ** 2) * np.sum(avg_male_phenotype ** 2))
+            self.alignment_angle_history.append(alignment_angle)
+
+            if self.gene_goodness is not None and self.fitness_direction is not None:
+                actual = np.mean(self.genotypes, axis=0) > 0.5
+                best = self.gene_goodness > 0
+                num_good_genes = np.sum(np.logical_xor(actual, best))
+                self.num_good_genes_history.append(num_good_genes)
+
+    def set_var(self, var, value):
+        #use setattr
+        if var == "population":
+            self.population = value
+        elif var == "genotype_size":
+            self.genotype_size = value
+        elif var == "phenotype_size":
+            self.phenotype_size = value
+        elif var == "mutation_rate":
+            self.mutation_rate = value
+        elif var == "num_mate_choices":
+            self.num_mate_choices = value
+        elif var == "selection_strength":
+            self.selection_strength = value
+        elif var == "selected_proportion":
+            self.selected_proportion = value
+        elif var == "fitness_function":
+            self.fitness_function = value[0]
+        elif var == "selection_function":
+            self.selection_function = value[0]
+        else:
+            raise "not a valid variable"
+
+    def multi_run(self, variable, values, new_seed=True):
+        """
+        variable can be population, genotype_size, phenotype_size, mutation_rate, num_mate_choices, selection_strength, selected_proportion
+        If it is selection or fitness function, values must be [[function, name], [function2, name2]...]
+        """
+        self.var_name = variable
+        if variable == "fitness_function" or variable == "selection_function":
+            self.var_history = [value[1] for value in values]
+        else:
+            self.var_history = values
+
+        self.multi_avg_fitness_history = []
+        self.multi_alignment_history = []
+        self.multi_avg_genotype_spread_history = []
+        self.multi_num_good_genes_history = []
+        self.multi_avg_d_history = []
+        self.multi_avg_preference_d_history = []
+        self.multi_avg_phenotype_0_history = []
+
+        params = {
+            'population': self.population,
+            'genotype_size': self.genotype_size,
+            'phenotype_size': self.phenotype_size,
+            'mutation_rate': self.mutation_rate,
+            'num_mate_choices': self.num_mate_choices,
+            'selection_strength': self.selection_strength,
+            'selected_proportion': self.selected_proportion,
+            'generations': self.generations,
+            'fitness_function': self.fitness_function,
+            'fitness_function_name': self.fitness_function_name,
+            'selection_function': self.selection_function,
+            'selection_function_name': self.selection_function_name,
+            'seed': self.seed,
+        }
+
+        pool = ProcessPool()
+
+        try:
+            results = pool.map(
+                run_on_copy_static,
+                itertools.repeat(params),
+                itertools.repeat(new_seed),
+                itertools.repeat(variable),
+                values,
+            )
+
+            # This part remains identical to your original code
+            for copy in results:
+                self.multi_avg_fitness_history.append(copy.avg_fitness_history)
+                self.multi_alignment_history.append(copy.alignment_history)
+                self.multi_avg_genotype_spread_history.append(copy.avg_genotype_spread_history)
+                self.multi_num_good_genes_history.append(copy.num_good_genes_history)
+                self.multi_avg_d_history.append(copy.avg_d_history)
+                self.multi_avg_preference_d_history.append(copy.avg_preference_d_history)
+                self.multi_avg_phenotype_0_history.append(copy.avg_phenotype_0_history)
+                self.generation_history = copy.generation_history
+
+        finally:
+            # Clean up the process pool safely
+            pool.close()
+            pool.join()
+            pool.clear()
+
+    def get_history_single(self, metric):
+        #[frame.get(metric) for frame in history]
+        if metric == "fitness":
+            return self.avg_fitness_history, None
+        elif metric == "fitness range":
+            return self.min_fitness_history, self.max_fitness_history
+        elif metric == "alignment":
+            return self.alignment_history, None
+        elif metric == "genotype spread":
+            return self.avg_genotype_spread_history, None
+        elif metric == "genotype spread range":
+            return self.min_genotype_spread_history, self.max_genotype_spread_history
+        elif metric == "num good genes":
+            return self.num_good_genes_history, None
+        elif metric == "d":
+            return self.avg_d_history, None
+        elif metric == "d range":
+            return self.min_d_history, self.max_d_history
+        elif metric == "preference d":
+            return self.avg_preference_d_history
+        elif metric == "preference d range":
+            return self.min_preference_d_history, self.max_preference_d_history
+        elif metric == "phenotype 0":
+            return self.avg_phenotype_0_history, None
+        elif metric == "alignment angle":
+            return self.alignment_angle_history, None
+        raise "not a valid metric"
+
+    def get_history(self, metrics):
+        if isinstance(metrics, str):
+            metrics_list = [metrics]
+        else:
+            metrics_list = metrics
+        list_of_pairs = [self.get_history_single(metric) for metric in metrics_list]
+        return [pair[0] for pair in list_of_pairs], [pair[1] for pair in list_of_pairs]
+
+    def get_multi_history(self, metric):
+        #[[frame.get(metric + str(i)) for i in range(self.num_runs)] for frame in history]
+        if metric == "fitness":
+            return self.multi_avg_fitness_history
+        elif metric == "alignment":
+            return self.multi_alignment_history
+        elif metric == "genotype spread":
+            return self.multi_avg_genotype_spread_history
+        elif metric == "num good genes":
+            return self.multi_num_good_genes_history
+        elif metric == "d":
+            return self.multi_avg_d_history
+        elif metric == "preference d":
+            return self.multi_avg_preference_d_history
+        elif metric == "phenotype 0":
+            return self.multi_avg_phenotype_0_history
+        raise "not a valid metric"
+
+    def get_final_history_single(self, metric):
+        multi_history = self.get_multi_history(metric)
+        return [history[-1] for history in multi_history]
+
+    def get_final_history(self, metrics):
+        if isinstance(metrics, str):
+            metrics_list = [metrics]
+        else:
+            metrics_list = metrics
+        return [self.get_final_history_single(metric) for metric in metrics_list]
+
+    def graph_to_axis(self, ax, metric, ma, mb, color):
+        ax.set_ylabel(metric, color=color)
+        for a, b, in zip(ma, mb):
+            if b is None:
+                ax.plot(self.generation_history, a, color=color, linewidth=2)
+            else:
+                ax.fill_between(self.generation_history, a, b, color=color, alpha=0.3)
+        ax.tick_params(axis='y', labelcolor=color)
+
+    def single_graph(self, metric1, metric2=None):
+        """
+        metric can be fitness, fitness range, alignment, genotype spread, genotype spread range, num good genes, d, d range, preference d, preference d range, phenotype 0
+        """
+        fig, ax1 = plt.subplots()
+        ax1.set_xlabel('Generation')
+
+        m1a, m1b = self.get_history(metric1)
+        color1 = 'tab:red'
+        self.graph_to_axis(ax1, metric1, m1a, m1b, color1)
+
+        if metric2 is not None:
+            m2a, m2b = self.get_history(metric2)
+            ax2 = ax1.twinx()
+            color2 = 'tab:blue'
+            self.graph_to_axis(ax2, metric2, m2a, m2b, color2)
+
+        plt.title(f"Pop: {self.population}, GSize: {self.genotype_size}, PSize: {self.phenotype_size}\nMutRate: {self.mutation_rate}, MateChoices: {self.num_mate_choices}, SStrength: {self.selection_strength}, SProp: {self.selected_proportion} \nGens: {self.generations}, FitFunc: {self.fitness_function_name}, SelectFunc: {self.selection_function_name}")
+        plt.show()
+
+    def generate_title(self):
+        p = self.population
+        g = self.genotype_size
+        ps = self.phenotype_size
+        mr = self.mutation_rate
+        mc = self.num_mate_choices
+        ss = self.selection_strength
+        sp = self.selected_proportion
+        ff = self.fitness_function_name
+        sf = self.selection_function_name
+        if self.var_name == "population":
+            p = "changing"
+        elif self.var_name == "genotype_size":
+            g = "changing"
+        elif self.var_name == "phenotype_size":
+            ps = "changing"
+        elif self.var_name == "mutation_rate":
+            mr = "changing"
+        elif self.var_name == "num_mate_choices":
+            mc = "changing"
+        elif self.var_name == "selection_strength":
+            ss = "changing"
+        elif self.var_name == "selected_proportion":
+            sp = "changing"
+        elif self.var_name == "fitness_function":
+            ff = "changing"
+        elif self.var_name == "selection_function":
+            sf = "changing"
+        return f"Pop: {p}, GSize: {g}, PSize: {ps}\nMutRate: {mr}, MateChoices: {mc}, SStrength: {ss}, SProp: {sp} \nGens: {self.generations}, FitFunc: {ff}, SelectFunc: {sf}"
+
+
+    def multi_graph(self, metric):
+        """
+        metric can be fitness, alignment, genotype spread, num good genes, d, preference d, phenotype 0
+        """
+        plt.xlabel('Generation')
+        history = self.get_multi_history(metric)
+        plt.plot(self.generation_history, np.array(history).T, linewidth=2)
+        plt.legend(self.var_history)
+        plt.title(self.generate_title())
+        plt.show()
+
+    def graph_over_var(self, metric1, metric2=None):
+        """
+        metric can be fitness, alignment, genotype spread, num good genes, d, preference d, phenotype 0
+        """
+        fig, ax1 = plt.subplots()
+        histories1 = self.get_final_history(metric1)
+        ax1.set_xlabel(self.var_name)
+        color1 = 'tab:red'
+        ax1.set_ylabel(metric1, color=color1)
+        ax1.plot(self.var_history, np.array(histories1).T, linewidth=2, color=color1)
+        ax1.tick_params(axis='y', labelcolor=color1)
+        if metric2 is not None:
+            histories2 = self.get_final_history(metric2)
+            ax2 = ax1.twinx()
+            color2 = 'tab:blue'
+            ax2.set_ylabel(metric2, color=color2)
+            ax2.plot(self.var_history, np.array(histories2).T, linewidth=2, color=color2)
+            ax2.tick_params(axis='y', labelcolor=color2)
+        plt.title(self.generate_title())
+        plt.show()
+
+def run_on_copy_static(init_params, new_seed, variable, val):
+    copy = Evolver(
+        init_params['population'],
+        init_params['genotype_size'],
+        init_params['phenotype_size'],
+        init_params['mutation_rate'],
+        init_params['num_mate_choices'],
+        init_params['selection_strength'],
+        init_params['selected_proportion'],
+        init_params['generations'],
+        init_params['fitness_function'],
+        init_params['fitness_function_name'],
+        init_params['selection_function'],
+        init_params['selection_function_name'],
+        None if new_seed else init_params['seed']
+    )
+    copy.set_var(variable, val)
+    copy.run()
+    print(f"Completed {variable}={val}")
+    return copy
