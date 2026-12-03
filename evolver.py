@@ -1,4 +1,5 @@
 import itertools
+import colorsys
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -8,15 +9,23 @@ from pathos.pools import ProcessPool
 
 #Testing Change
 
+GENERATION_VARIABLES = 'fitness, fitness range, genotype spread, genotype spread range, alignment, d, d range, preference d, preference d range, phenotype 0, phenotype 0 range, alignment angle, num good genes, fitness decrease 5'
+FINAL_VARIABLES = 'fitness, genotype spread, alignment, d, preference d, phenotype 0, alignment angle, num good genes, max fitness decrease'
+
+
 class Evolver:
 
     def __init__(self, population=1000, genotype_size=1000, phenotype_size=50,
                  mutation_rate=0.001, num_mate_choices=1,selection_strength=1,
                  selected_proportion=0.5, generations=1000, fitness_function=None, fitness_function_name="linear",
-                 selection_function=None, selection_function_name="best", seed=None):
-        self.seed = seed
+                 selection_function=None, selection_function_name="best", seed=None, generate_new_seed=False):
         if seed is None:
-            self.seed = np.random.randint(2 ** 31)
+            self.seed = np.random.randint(0, 2**31)
+        elif generate_new_seed:
+            temp_rng = np.random.default_rng(seed)
+            self.seed = temp_rng.integers(0, 2**31)
+        else:
+            self.seed = seed
         self.rng = np.random.default_rng(self.seed)
         self.population = population
         self.genotype_size = genotype_size
@@ -37,11 +46,11 @@ class Evolver:
                 comma_index = fitness_function_name.index(",")
                 self.fitness_function = fitness_functions.rastrigin_function_creator(float(fitness_function_name[10:comma_index]), float(fitness_function_name[comma_index+2:-1]))
             else:
-                self.fitness_function = eval(f"fitness_functions.{fitness_function_name}")
+                self.fitness_function = getattr(fitness_functions, fitness_function_name)
         self.selection_function = selection_function
         self.selection_function_name = selection_function_name
         if selection_function is None:
-            self.selection_function = eval(f"selection_functions.{selection_function_name}")
+            self.selection_function = getattr(selection_functions, selection_function_name)
 
         self.history = []
         self.multi_history = np.ndarray(shape=(0,))
@@ -107,9 +116,8 @@ class Evolver:
             genotypes = np.stack(next_generation)
 
             frame = {}
-            frame['gen'] = gen
 
-            frame['avg_fitness'] = np.mean(fitnesses)
+            frame['fitness'] = np.mean(fitnesses)
             frame['min_fitness'] = np.min(fitnesses)
             frame['max_fitness'] = np.max(fitnesses)
 
@@ -148,13 +156,21 @@ class Evolver:
                 num_good_genes = np.sum(np.logical_xor(actual, best))
                 frame['num_good_genes'] = num_good_genes
 
+            if gen >= 5:
+                frame['fitness_decrease_5'] = self.history[gen-5]['fitness'] - frame['fitness']
+
+            if gen == self.generations - 1 and gen >= 5:
+                frame['max_fitness_decrease'] = np.max([h['fitness_decrease_5'] for h in self.history[5:] + [frame]])
+
             self.history.append(frame)
+
+        return np.mean(phenotypes, axis=0)
 
     def multi_run(self, param_dict, new_seed=True):
         """
         param_dict: dictionary where keys are variable names (e.g. "population", "mutation_rate")
                     and values are lists/arrays of values for each variable.
-        Runs on every combination of variables and returns an ndarray of len(param_dict) dimensions.
+        Runs on every combination of variables and sets self.multi_history to an ndarray of len(param_dict) dimensions.
         """
         variables = list(param_dict.keys())
         raw_values = [list(v) for v in param_dict.values()]
@@ -210,7 +226,9 @@ class Evolver:
             pool.join()
             pool.clear()
 
-        self.multi_history = np.array(results, dtype=object).reshape(shape)
+        arr = np.empty(len(results), dtype=object)
+        arr[:] = results
+        self.multi_history = arr.reshape(shape)
 
     def get_history(self, metric):
         return [frame.get(metric) for frame in self.history]
@@ -223,22 +241,26 @@ class Evolver:
         extract = np.vectorize(lambda history: history[-1].get(metric), otypes=[object])
         return extract(self.multi_history)
 
-    def graph_to_axis(self, ax, metric, values_or_mins, maxes=None, color):
-        ax.set_ylabel(metric, color=color)
-        if maxes is None or None in maxes:
-            ax.plot(self.get_history('gen'), values_or_mins, color=color, linewidth=2)
-        else:
-            ax.fill_between(self.get_history('gen'), values_or_mins, maxes, color=color, alpha=0.3)
-        # for value_or_min, max in zip(values_or_mins, maxes):
-        #     if max is None:
-        #         ax.plot(self.get_history('gen'), value_or_min, color=color, linewidth=2)
-        #     else:
-        #         ax.fill_between(self.generation_history, value_or_min, max, color=color, alpha=0.3)
-        ax.tick_params(axis='y', labelcolor=color)
+    def create_title(self, vars=None):
+        temps = []
+        if vars is not None:
+            for var in vars:
+                temps.append(getattr(self, var))
+                setattr(self, var, "changing")
+        title =  (f"Pop: {self.population}, GSize: {self.genotype_size}, PSize: {self.phenotype_size}\n"
+                  f"MutRate: {self.mutation_rate}, MateChoices: {self.num_mate_choices}, SStrength: {self.selection_strength}, SProp: {self.selected_proportion} \n"
+                  f"Gens: {self.generations}, FitFunc: {self.fitness_function_name}, SelectFunc: {self.selection_function_name}")
+        if vars is not None:
+            for var, temp in zip(vars, temps):
+                setattr(self, var, temp)
+        return title
+
+    def convert_key(self, key):
+        return key.replace(" ", "_")
 
     def graph(self, metric):
         """
-        metric can be fitness, fitness range, alignment, genotype spread, genotype spread range, num good genes, d, d range, preference d, preference d range, phenotype 0
+        metric can be one of {generation_variables} or a list of metrics
         """
         if isinstance(metric, str):
             metrics = [metric]
@@ -246,75 +268,180 @@ class Evolver:
             metrics = metric
 
         for m in metrics:
-            if m.endswith(' range'):
-                plt.fill_between(self.get_history("gen"), self.get_history(f"min_{m[:-6]}"), self.get_history(f"max_{m[:-6]}"), alpha=0.3)
-            else:
-                plt.plot(self.get_history("gen"), self.get_history(m), linewidth=2)
-        plt.legend(metrics)
+            self.add_metric_to_plot(plt, m)
+
+        if len(metrics) > 1:
+            plt.legend(metrics)
         plt.title(self.create_title())
+        plt.xlabel("Generation")
+        plt.ylabel(metric)
         plt.show()
+
+    def add_metric_to_plot(self, plot, metric, color=None):
+        key = self.convert_key(metric)
+        if key.endswith('_range'):
+            plot.fill_between(range(len(self.history)), self.get_history(f"min_{key[:-6]}"), self.get_history(f"max_{key[:-6]}"), color=color, alpha=0.3)
+        else:
+            plot.plot(range(len(self.history)), self.get_history(key), color=color, linewidth=2)
 
     def two_axis_graph(self, metric1, metric2):
         """
-        metric can be fitness, fitness range, alignment, genotype spread, genotype spread range, num good genes, d, d range, preference d, preference d range, phenotype 0
+        metrics can be from {generation_variables}
         """
         fig, ax1 = plt.subplots()
-        ax1.set_xlabel('Generation')
-
-        m1a, m1b = self.get_history(metric1)
+        
         color1 = 'tab:red'
-        self.graph_to_axis(ax1, metric1, m1a, m1b, color1)
+        self.add_metric_to_plot(ax1, metric1, color1)
+        ax1.set_ylabel(metric1, color=color1)
+        ax1.tick_params(axis='y', labelcolor=color1)
 
-        m2a, m2b = self.get_history(metric2)
         ax2 = ax1.twinx()
         color2 = 'tab:blue'
-        self.graph_to_axis(ax2, metric2, m2a, m2b, color2)
+        self.add_metric_to_plot(ax2, metric2, color2)
+        ax2.set_ylabel(metric2, color=color2)
+        ax2.tick_params(axis='y', labelcolor=color2)
 
-        plt.title(self.create_title())
-        plt.show()
-
-    def create_title(self, var=None):
-        temp = None
-        if var is not None:
-            temp = getattr(self, var)
-            setattr(self, var, "changing")
-        title =  (f"Pop: {self.population}, GSize: {self.genotype_size}, PSize: {self.phenotype_size}\n"
-                  f"MutRate: {self.mutation_rate}, MateChoices: {self.num_mate_choices}, SStrength: {self.selection_strength}, SProp: {self.selected_proportion} \n"
-                  f"Gens: {self.generations}, FitFunc: {self.fitness_function_name}, SelectFunc: {self.selection_function_name}")
-        if var is not None:
-            setattr(self, var, temp)
-        return title
-
-    def multi_graph(self, metric):
-        """
-        metric can be fitness, alignment, genotype spread, num good genes, d, preference d, phenotype 0
-        """
         plt.xlabel('Generation')
-        history = self.get_multi_history(metric)
-        plt.plot(self.generation_history, np.array(history).T, linewidth=2)
-        plt.legend(self.var_values)
         plt.title(self.create_title())
         plt.show()
 
-    def graph_over_var(self, metric1, metric2=None):
+    def multi_graph(self, metric, swap=False):
         """
-        metric can be fitness, alignment, genotype spread, num good genes, d, preference d, phenotype 0
+        metric can be from {generation_variables}
+        Supports 1 or 2 variables.
+        When 2 variables are provided:
+          - Variable 1 (or Variable 2 if swap=True) is represented by hue.
+          - Variable 2 (or Variable 1 if swap=True) is represented by brightness.
+          - Each line is labeled in the legend.
         """
+        assert self.var_names is not None and len(self.var_names) in (1, 2), "multi_graph requires 1 or 2 variables"
+        key = self.convert_key(metric)
+        is_range = key.endswith('_range')
+
+        if len(self.var_names) == 1:
+            if is_range:
+                base_key = key[:-6]
+                min_histories = np.stack(self.get_multi_history("min_" + base_key))
+                max_histories = np.stack(self.get_multi_history("max_" + base_key))
+                for min_history, max_history in zip(min_histories, max_histories):
+                    plt.fill_between(range(len(min_history)), min_history, max_history, alpha=0.3)
+            else:
+                histories = np.stack(self.get_multi_history(key))
+                plt.plot(range(max([len(h) for h in histories])), histories.T, linewidth=2)
+            plt.legend(self.var_values[0], title=self.var_names[0])
+        else:
+            hue_var_idx = 1 if swap else 0
+            bright_var_idx = 0 if swap else 1
+            n_hue = len(self.var_values[hue_var_idx])
+            n_bright = len(self.var_values[bright_var_idx])
+
+            if is_range:
+                base_key = key[:-6]
+                min_histories = self.get_multi_history(f"min_{base_key}")
+                max_histories = self.get_multi_history(f"max_{base_key}")
+            else:
+                histories = self.get_multi_history(key)
+
+            n1 = len(self.var_values[0])
+            n2 = len(self.var_values[1])
+
+            for i in range(n1):
+                for j in range(n2):
+                    hue_idx = j if swap else i
+                    bright_idx = i if swap else j
+
+                    h = hue_idx / n_hue
+                    v = 0.35 + 0.60 * (bright_idx / (n_bright - 1)) if n_bright > 1 else 0.85
+                    color = colorsys.hsv_to_rgb(h, 0.85, v)
+
+                    val1 = self.var_values[0][i]
+                    val2 = self.var_values[1][j]
+                    label = f"{self.var_names[0]}={val1}, {self.var_names[1]}={val2}"
+
+                    if is_range:
+                        min_h = min_histories[i, j]
+                        max_h = max_histories[i, j]
+                        plt.fill_between(range(len(min_h)), min_h, max_h, color=color, alpha=0.3, label=label)
+                    else:
+                        h_data = histories[i, j]
+                        plt.plot(range(len(h_data)), h_data, color=color, linewidth=2, label=label)
+
+            plt.legend()
+
+        plt.xlabel('Generation')
+        plt.ylabel(metric)
+        plt.title(self.create_title(self.var_names))
+        plt.show()
+
+    def graph_over_var(self, metric):
+        """
+        metric can be from {final_variables} or a list of metrics
+        """
+        assert self.var_names is not None and len(self.var_names) == 1
+
+        if isinstance(metric, str):
+            metrics = [metric]
+        else:
+            metrics = metric
+
+        for m in metrics:
+            self.add_final_metric_to_plot(plt, m)
+
+        if len(metrics) > 1:
+            plt.legend(metrics)
+        plt.xlabel(self.var_names[0])
+        plt.ylabel(metric)
+        plt.title(self.create_title(self.var_names))
+        plt.show()
+
+    def add_final_metric_to_plot(self, plot, metric, color=None):
+        key = self.convert_key(metric)
+        history = self.get_final_history(key)
+        plot.plot(self.var_values[0], history, linewidth=2, color=color)
+
+    def two_axis_graph_over_var(self, metric1, metric2):
+        """
+        metrics can be from {final_variables}
+        """
+        assert self.var_names is not None and len(self.var_names) == 1
+
         fig, ax1 = plt.subplots()
-        histories1 = self.get_final_history(metric1)
-        ax1.set_xlabel(self.var_name)
         color1 = 'tab:red'
+        self.add_final_metric_to_plot(ax1, metric1, color1)
         ax1.set_ylabel(metric1, color=color1)
-        ax1.plot(self.var_values, np.array(histories1).T, linewidth=2, color=color1)
         ax1.tick_params(axis='y', labelcolor=color1)
-        if metric2 is not None:
-            histories2 = self.get_final_history(metric2)
-            ax2 = ax1.twinx()
-            color2 = 'tab:blue'
-            ax2.set_ylabel(metric2, color=color2)
-            ax2.plot(self.var_values, np.array(histories2).T, linewidth=2, color=color2)
-            ax2.tick_params(axis='y', labelcolor=color2)
-        plt.title(self.create_title())
+
+        ax2 = ax1.twinx()
+        color2 = 'tab:blue'
+        self.add_final_metric_to_plot(ax2, metric2, color2)
+        ax2.set_ylabel(metric2, color=color2)
+        ax2.tick_params(axis='y', labelcolor=color2)
+
+        plt.xlabel(self.var_names[0])
+        plt.title(self.create_title(self.var_names))
+        plt.show()
+
+    def multi_graph_over_var(self, metric, swap=False):
+        """
+        metric can be from {final_variables}
+        """
+        assert self.var_names is not None and len(self.var_names) == 2
+
+        key = self.convert_key(metric)
+        results = self.get_final_history(key)
+        if not swap:
+            results = results.T
+        x_values = self.var_values[1] if swap else self.var_values[0]
+        for row in results:
+            plt.plot(x_values, row, linewidth=2)
+
+        x_label = self.var_names[1] if swap else self.var_names[0]
+        plt.xlabel(x_label)
+        plt.ylabel(metric)
+        legend_values = self.var_values[0] if swap else self.var_values[1]
+        legend_title = self.var_names[0] if swap else self.var_names[1]
+        plt.legend(legend_values, title=legend_title)
+        plt.title(self.create_title(self.var_names))
         plt.show()
 
 def run_on_copy(init_params, new_seed, variables, combo):
@@ -342,7 +469,8 @@ def run_on_copy(init_params, new_seed, variables, combo):
         init_params['fitness_function_name'],
         init_params['selection_function'],
         init_params['selection_function_name'],
-        None if new_seed else init_params['seed']
+        init_params['seed'],
+        new_seed
     )
 
     copy.run()
